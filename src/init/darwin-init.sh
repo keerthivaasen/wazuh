@@ -103,6 +103,15 @@ fi
 
 while : ; do
     trap capture_sigterm SIGTERM
+    if [ -f '${INSTALLATION_PATH}'/var/run/.wazuh-control-request ]; then
+        action=`cat '${INSTALLATION_PATH}'/var/run/.wazuh-control-request 2>/dev/null`
+        rm -f '${INSTALLATION_PATH}'/var/run/.wazuh-control-request
+        case "$action" in
+            reload|restart)
+                '${INSTALLATION_PATH}'/bin/wazuh-control "$action"
+                ;;
+        esac
+    fi
     sleep 3
 done
 ' > $LAUNCHER_SCRIPT

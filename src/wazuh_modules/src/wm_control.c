@@ -125,6 +125,33 @@ bool wm_control_wait_for_service_active(const char *service) {
 }
 
 size_t wm_control_execute_action(const char *action, const char *service, char **output) {
+#ifdef __APPLE__
+    /* OPTION 2: route reload/restart through the Wazuh-launcher launchd anchor.
+     * Forking wazuh-control directly from modulesd makes wazuh-modulesd the TCC
+     * "responsible process" of the respawned daemons, so wazuh-syscheckd's Full
+     * Disk Access entry gets filed under wazuh-modulesd and syscheckd never
+     * appears in the FDA list. Instead we drop a request flag that
+     * Wazuh-launcher (the launchd job anchor, a shell) polls; it runs
+     * `wazuh-control <action>` in the same launchd-clean lineage as boot, so
+     * tccd files the FDA entry under wazuh-syscheckd itself.
+     * See src/init/darwin-init.sh (Wazuh-launcher loop). The path is relative
+     * to the install dir, matching the "bin/wazuh-control" convention below. */
+    (void)service;
+    {
+        const char *flag = "var/run/.wazuh-control-request";
+        FILE *fp = fopen(flag, "w");
+        if (fp == NULL) {
+            mterror(WM_CONTROL_LOGTAG, "Cannot write control request flag '%s': %s (%d)", flag, strerror(errno), errno);
+            os_strdup("err Cannot write control flag", *output);
+            return strlen(*output);
+        }
+        fprintf(fp, "%s\n", action);
+        fclose(fp);
+        mtinfo(WM_CONTROL_LOGTAG, "Requested '%s' via Wazuh-launcher anchor (flag '%s')", action, flag);
+        os_strdup("ok ", *output);
+        return strlen(*output);
+    }
+#else
     bool use_systemd = wm_control_check_systemd();
     char *exec_cmd[4] = {NULL};
 
@@ -163,6 +190,7 @@ size_t wm_control_execute_action(const char *action, const char *service, char *
             os_strdup("ok ", *output);
             return strlen(*output);
     }
+#endif
 }
 
 size_t wm_control_dispatch(char *command, char **output) {
