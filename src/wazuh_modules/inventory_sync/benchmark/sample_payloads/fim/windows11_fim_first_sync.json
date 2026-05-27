@@ -6,7 +6,6 @@
     "module": "fim",
     "mode": "ModuleFull",
     "option": "Sync",
-    "size": 27726,
     "indices": [
       "wazuh-states-fim-files",
       "wazuh-states-fim-registry-keys",
