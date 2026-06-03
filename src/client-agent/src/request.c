@@ -153,6 +153,37 @@ int req_push(char * buffer, size_t length) {
 #ifndef WIN32
 
         if (strcmp(target, "agent")) {
+            /*
+             * Security audit fix C1: ``target`` is parsed from the manager's
+             * ``#!-req <counter> <target> <payload>`` message. The previous
+             * implementation concatenated it directly into
+             * ``queue/sockets/%s`` without consulting the ``allowed_sockets``
+             * hash that ``req_init()`` already builds, allowing path traversal
+             * (e.g. ``target = "../../tmp/evil"``) to connect to any unix
+             * socket the agent process can reach. Enforce the allow-list and
+             * reject any payload that contains path separators.
+             */
+            if (strchr(target, '/') != NULL ||
+                strchr(target, '\\') != NULL ||
+                strstr(target, "..") != NULL ||
+                target[0] == '\0') {
+                mwarn("At req_push(): rejecting target '%s' (path traversal attempt).", target);
+                snprintf(response, REQ_RESPONSE_LENGTH,
+                         CONTROL_HEADER HC_REQUEST "%s err Invalid target",
+                         counter);
+                send_msg(response, -1);
+                return -1;
+            }
+            if (allowed_sockets == NULL ||
+                OSHash_Get(allowed_sockets, target) == NULL) {
+                mwarn("At req_push(): rejecting target '%s' (not in allowed_sockets).", target);
+                snprintf(response, REQ_RESPONSE_LENGTH,
+                         CONTROL_HEADER HC_REQUEST "%s err Unknown target",
+                         counter);
+                send_msg(response, -1);
+                return -1;
+            }
+
             char sockname[PATH_MAX];
             snprintf(sockname, PATH_MAX, "queue/sockets/%s", target);
 

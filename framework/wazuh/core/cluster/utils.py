@@ -190,11 +190,20 @@ def read_cluster_config(config_file=common.OSSEC_CONF, from_import=False) -> typ
     config_cluster : dict
         Dictionary with cluster configuration.
     """
+    # Security audit fix B1: the published default Fernet key
+    # ``fd3350b86d239654e34866ab3c4988a8`` is the single most damaging
+    # configuration regression in Wazuh — a deployment that forgets to
+    # override it ships with a publicly-known cluster secret, so any
+    # attacker reaching TCP 1516 can join as worker or master. Track the
+    # default key as a sentinel so we can refuse to start when it is the
+    # effective value in use.
+    DEFAULT_INSECURE_FERNET_KEY = 'fd3350b86d239654e34866ab3c4988a8'
+
     cluster_default_configuration = {
         'node_type': 'master',
         'name': 'wazuh',
         'node_name': 'node01',
-        'key': 'fd3350b86d239654e34866ab3c4988a8',
+        'key': DEFAULT_INSECURE_FERNET_KEY,
         'port': 1516,
         'bind_addr': '127.0.0.1',
         'nodes': ['127.0.0.1'],
@@ -226,6 +235,22 @@ def read_cluster_config(config_file=common.OSSEC_CONF, from_import=False) -> typ
 
     if config_cluster.get(HAPROXY_HELPER):
         config_cluster[HAPROXY_HELPER] = parse_haproxy_helper_config(config_cluster[HAPROXY_HELPER])
+
+    # Security audit fix B1: refuse to start the cluster with the documented
+    # default key. ``disabled: yes`` deployments are tolerated; only the
+    # ``disabled: no`` (or unset) path enforces this check.
+    if str(config_cluster.get('disabled', 'no')).lower() not in {'yes', 'true', '1'}:
+        if config_cluster.get('key') == DEFAULT_INSECURE_FERNET_KEY:
+            raise WazuhError(
+                3004,
+                extra_message=(
+                    "Cluster key is the documented default "
+                    f"'{DEFAULT_INSECURE_FERNET_KEY}'. This key is public in the "
+                    "Wazuh source tree and provides no authentication. Set a "
+                    "32-byte random value in the <cluster><key> element before "
+                    "enabling cluster mode."
+                ),
+            )
 
     return config_cluster
 

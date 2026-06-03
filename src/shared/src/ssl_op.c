@@ -103,12 +103,16 @@ SSL_CTX *get_ssl_context(const char *ciphers, int auto_method)
         goto CONTEXT_ERR;
     }
 
-    /* Explicitly set options and cipher list */
-
-    // If auto_method isn't set, allow TLSv1.2 only
-    if (!auto_method) {
-        SSL_CTX_set_options(ctx, SSL_OP_NO_SSLv3 | SSL_OP_NO_TLSv1 | SSL_OP_NO_TLSv1_1);
-    }
+    /* Explicitly set options and cipher list.
+     *
+     * Security audit fix A9: previously ``auto_method`` skipped the
+     * SSLv3/TLS1.0/TLS1.1 disable list entirely, leaving the door open to
+     * cipher-downgrade attacks. Always disable the legacy protocols — the
+     * auto-negotiation knob is only meant to control which TLS *method* the
+     * agent advertises, not to opt out of basic protocol hardening.
+     */
+    SSL_CTX_set_options(ctx, SSL_OP_NO_SSLv3 | SSL_OP_NO_TLSv1 | SSL_OP_NO_TLSv1_1);
+    (void)auto_method;
 
     if (!(SSL_CTX_set_cipher_list(ctx, ciphers))) {
         goto CONTEXT_ERR;

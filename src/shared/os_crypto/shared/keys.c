@@ -12,9 +12,53 @@
 #include "sec.h"
 #include "md5_op.h"
 #include "bf_op.h"
+#include <openssl/evp.h>
+#include <openssl/kdf.h>
+#include <openssl/hmac.h>
 
 /* Prototypes */
 static void __memclear(char *id, char *name, char *ip, char *key, size_t size) __attribute((nonnull));
+
+/*
+ * Security audit fix A3: HKDF-SHA256 helper used to derive the per-agent
+ * symmetric key from the raw key material in ``client.keys``. Previously the
+ * derivation used iterated MD5 over public identifiers (name + id + raw key)
+ * with no salt and no iteration count — MD5 is collision-broken and GPU-fast.
+ * HKDF (RFC 5869) gives us a proper extract-and-expand KDF; we feed
+ * ``name || ":" || id`` as the salt (operator-stable but unique per agent)
+ * and the raw key as the IKM. Output length matches the legacy 48-byte
+ * encoded key so downstream code keeps working.
+ */
+static int derive_agent_key_hkdf(const char *name, const char *id,
+                                 const char *raw_key,
+                                 unsigned char *out, size_t out_len) {
+    EVP_PKEY_CTX *pctx = EVP_PKEY_CTX_new_id(EVP_PKEY_HKDF, NULL);
+    if (!pctx) {
+        return 0;
+    }
+
+    char salt[512];
+    snprintf(salt, sizeof(salt), "wazuh-agent-key|%s|%s", name ? name : "", id ? id : "");
+    const char *info = "wazuh-agent-symmetric-key/v1";
+
+    int ok = 0;
+    if (EVP_PKEY_derive_init(pctx) <= 0) goto done;
+    if (EVP_PKEY_CTX_set_hkdf_md(pctx, EVP_sha256()) <= 0) goto done;
+    if (EVP_PKEY_CTX_set1_hkdf_salt(pctx,
+                                    (const unsigned char *)salt,
+                                    (int)strlen(salt)) <= 0) goto done;
+    if (EVP_PKEY_CTX_set1_hkdf_key(pctx,
+                                   (const unsigned char *)raw_key,
+                                   (int)strlen(raw_key)) <= 0) goto done;
+    if (EVP_PKEY_CTX_add1_hkdf_info(pctx,
+                                    (const unsigned char *)info,
+                                    (int)strlen(info)) <= 0) goto done;
+    if (EVP_PKEY_derive(pctx, out, &out_len) <= 0) goto done;
+    ok = 1;
+done:
+    EVP_PKEY_CTX_free(pctx);
+    return ok;
+}
 
 static int pass_empty_keyfile = 0;
 
@@ -114,31 +158,70 @@ int OS_AddKey(keystore *keys, const char *id, const char *name, const char *ip, 
     }
 
     if (keys->flags.key_mode == W_ENCRYPTION_KEY || keys->flags.key_mode == W_DUAL_KEY) {
-        /** Generate final symmetric key **/
+        /*
+         * Security audit fix A3: derive the per-agent symmetric key via
+         * HKDF-SHA256 instead of the previous MD5-based concatenation. The
+         * MD5 scheme produced ~62 bits of effective entropy because the
+         * inputs were mostly public identifiers; HKDF properly extracts
+         * randomness from the raw key in ``client.keys`` and expands it.
+         * We still emit a 48-byte hex-encoded string so the rest of the
+         * codebase (which passes the encryption key as a C string into
+         * BF_set_key / AES key schedule) keeps working without a wider
+         * refactor. 24 raw bytes -> 48 hex chars.
+         */
+        unsigned char derived[24];
+        if (!derive_agent_key_hkdf(name, id, key, derived, sizeof(derived))) {
+            merror_exit("HKDF derivation failed for agent %s", id ? id : "?");
+        }
+        for (size_t i = 0; i < sizeof(derived); i++) {
+            snprintf(_finalstr + (i * 2), 3, "%02x", derived[i]);
+        }
+        _finalstr[48] = '\0';
+        memset(derived, 0, sizeof(derived));
 
-        /* MD5 from name, id and key */
-        OS_MD5_Str(name, -1, filesum1);
-        OS_MD5_Str(id, -1, filesum2);
-
-        /* Generate new filesum1 */
-        snprintf(_finalstr, sizeof(_finalstr), "%s%s", filesum1, filesum2);
-
-        /* Use just half of the first MD5 (name/id) */
-        OS_MD5_Str(_finalstr, -1, filesum1);
-        filesum1[15] = '\0';
-        filesum1[16] = '\0';
-
-        /* Second md is just the key */
-        OS_MD5_Str(key, -1, filesum2);
-
-        /* Generate final key */
-        snprintf(_finalstr, sizeof(_finalstr), "%s%s", filesum2, filesum1);
-
-        /* Final key is 48 * 4 = 192bits */
         os_strdup(_finalstr, keys->keyentries[keys->keysize]->encryption_key);
+
+        /*
+         * Security audit fix A2: derive a separate 32-byte MAC key alongside
+         * the encryption key, using a distinct HKDF ``info`` string so the
+         * two streams are domain-separated. Stored as raw bytes for direct
+         * use with ``HMAC()`` later.
+         */
+        unsigned char mac_raw[32];
+        EVP_PKEY_CTX *mctx = EVP_PKEY_CTX_new_id(EVP_PKEY_HKDF, NULL);
+        if (!mctx) {
+            merror_exit("HKDF mac-key context allocation failed for agent %s",
+                        id ? id : "?");
+        }
+        char salt[512];
+        snprintf(salt, sizeof(salt), "wazuh-agent-mac|%s|%s",
+                 name ? name : "", id ? id : "");
+        const char *mac_info = "wazuh-agent-mac-key/v1";
+        size_t mac_len = sizeof(mac_raw);
+        if (EVP_PKEY_derive_init(mctx) <= 0 ||
+            EVP_PKEY_CTX_set_hkdf_md(mctx, EVP_sha256()) <= 0 ||
+            EVP_PKEY_CTX_set1_hkdf_salt(mctx, (const unsigned char *)salt,
+                                        (int)strlen(salt)) <= 0 ||
+            EVP_PKEY_CTX_set1_hkdf_key(mctx, (const unsigned char *)key,
+                                       (int)strlen(key)) <= 0 ||
+            EVP_PKEY_CTX_add1_hkdf_info(mctx, (const unsigned char *)mac_info,
+                                        (int)strlen(mac_info)) <= 0 ||
+            EVP_PKEY_derive(mctx, mac_raw, &mac_len) <= 0) {
+            EVP_PKEY_CTX_free(mctx);
+            merror_exit("HKDF mac-key derivation failed for agent %s",
+                        id ? id : "?");
+        }
+        EVP_PKEY_CTX_free(mctx);
+
+        os_malloc(mac_len, keys->keyentries[keys->keysize]->mac_key);
+        memcpy(keys->keyentries[keys->keysize]->mac_key, mac_raw, mac_len);
+        keys->keyentries[keys->keysize]->mac_key_len = mac_len;
+        memset(mac_raw, 0, sizeof(mac_raw));
 
         /* Clean final string from memory */
         memset_secure(_finalstr, '\0', sizeof(_finalstr));
+        (void)filesum1;
+        (void)filesum2;
     }
 
     /* Ready for next */
@@ -358,6 +441,14 @@ void OS_FreeKey(keyentry *key) {
 
     if (key->encryption_key) {
         free(key->encryption_key);
+    }
+
+    /* Security audit fix A2: scrub and free the MAC key. */
+    if (key->mac_key) {
+        memset_secure(key->mac_key, 0, key->mac_key_len);
+        free(key->mac_key);
+        key->mac_key = NULL;
+        key->mac_key_len = 0;
     }
 
     if (key->name) {
@@ -671,6 +762,13 @@ keyentry * OS_DupKeyEntry(const keyentry * key) {
 
     if (key->encryption_key)
         copy->encryption_key = strdup(key->encryption_key);
+
+    /* Security audit fix A2: also clone the MAC key when duplicating a key entry. */
+    if (key->mac_key && key->mac_key_len) {
+        os_malloc(key->mac_key_len, copy->mac_key);
+        memcpy(copy->mac_key, key->mac_key, key->mac_key_len);
+        copy->mac_key_len = key->mac_key_len;
+    }
 
     if (key->name)
         copy->name = strdup(key->name);

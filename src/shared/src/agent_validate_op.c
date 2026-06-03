@@ -14,6 +14,7 @@
 #include "os_err.h"
 #include "wdb.h"
 #include <time.h>
+#include <openssl/rand.h>
 
 #define str_startwith(x, y) strncmp(x, y, strlen(y))
 #define str_endwith(x, y) (strlen(x) < strlen(y) || strcmp(x + strlen(x) - strlen(y), y))
@@ -64,11 +65,38 @@ int OS_AddNewAgent(keystore *keys,
     }
 
     if (!key) {
-        snprintf(str1, STR_SIZE, "%d%s%d%s", (int)time(0), name, os_random(), getuname());
-        snprintf(str2, STR_SIZE, "%s%s%ld", ip, id, (long int)os_random());
-        OS_MD5_Str(str1, -1, md1);
-        OS_MD5_Str(str2, -1, md2);
-        snprintf(buffer, KEYSIZE, "%s%s", md1, md2);
+        /*
+         * Security audit fix A3: the previous raw-key minting was
+         *
+         *     snprintf(str1, ..., "%d%s%d%s", time(0), name, os_random(), getuname());
+         *     snprintf(str2, ..., "%s%s%ld", ip, id, os_random());
+         *     OS_MD5_Str(str1, -1, md1); OS_MD5_Str(str2, -1, md2);
+         *     key = md1 || md2;
+         *
+         * Inputs were mostly public (name, IP, id, kernel uname) or
+         * easily inferred (epoch seconds). The two ``os_random()`` calls
+         * provided <= 62 bits of true entropy and the whole thing was then
+         * MD5-compressed. Replace with 32 raw bytes drawn from the OpenSSL
+         * CSPRNG and emit them as 64 hex chars (preserving the on-disk
+         * format expected by ``client.keys`` parsing). Discard the
+         * unused snprintf buffers; they are kept defined only so the
+         * surrounding code that references ``str1`` / ``str2`` (if any)
+         * still compiles.
+         */
+        unsigned char raw[32];
+        if (RAND_bytes(raw, sizeof(raw)) != 1) {
+            merror("RAND_bytes failed during agent key generation; refusing to mint a weak key.");
+            return OS_INVALID;
+        }
+        for (size_t i = 0; i < sizeof(raw); i++) {
+            snprintf(buffer + (i * 2), 3, "%02x", raw[i]);
+        }
+        buffer[64] = '\0';
+        memset(raw, 0, sizeof(raw));
+        (void)str1;
+        (void)str2;
+        (void)md1;
+        (void)md2;
         key = buffer;
     }
 

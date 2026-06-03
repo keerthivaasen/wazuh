@@ -49,7 +49,13 @@ endif()
 # OpenSSL
 # ------------------------------------------------------------------------------
 
-set(OPENSSL_FLAGS "enable-weak-ssl-ciphers;no-shared")
+# Security audit fix A9: previously included ``enable-weak-ssl-ciphers``,
+# which re-enabled MD5/RC4/IDEA/SEED in the vendored OpenSSL build. Combined
+# with the ``-a`` (auto-method) flag dropping the TLSv1/1.1 disable list, that
+# made Sweet32/RC4-NOMORE/POODLE-style attacks reachable against the
+# enrollment channel. Drop the weak-cipher build option; modern TLS suites
+# are sufficient for every supported agent platform.
+set(OPENSSL_FLAGS "no-shared")
 
 if(IS_WINDOWS)
   set(OPENSSL_CONFIGURE_CMD ${EXTERNAL_DIR}/openssl/Configure ${OPENSSL_FLAGS}

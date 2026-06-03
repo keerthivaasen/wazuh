@@ -50,6 +50,13 @@ typedef struct _keyentry {
     char *id;
     char *raw_key;
     char *encryption_key;
+    /*
+     * Security audit fix A2: dedicated MAC key for HMAC-SHA256 integrity.
+     * Derived from the same raw key as ``encryption_key`` but via HKDF with
+     * a distinct info string so the two key streams are domain-separated.
+     */
+    unsigned char *mac_key;
+    size_t mac_key_len;
     char *name;
     _Atomic (bool) post_startup;
 

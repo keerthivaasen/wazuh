@@ -8,7 +8,9 @@ from connexion import exceptions
 from content_size_limit_asgi.errors import ContentSizeExceeded
 
 from api import configuration
-from api.middlewares import ip_block, ip_stats, ip_lock, LOGIN_ENDPOINT, RUN_AS_LOGIN_ENDPOINT
+from api.middlewares import (ip_block, ip_stats, ip_lock,
+                             LOGIN_ENDPOINT, RUN_AS_LOGIN_ENDPOINT,
+                             _get_client_ip)
 from api.api_exception import ExpectFailedException
 from api.controllers.util import json_response, build_recursion_error_response, ERROR_CONTENT_TYPE
 from wazuh.core.utils import get_utc_now
@@ -27,15 +29,23 @@ async def prevent_bruteforce_attack(request: ConnexionRequest, attempts: int = 5
 
     if request.scope['path'] in {LOGIN_ENDPOINT, RUN_AS_LOGIN_ENDPOINT} and \
             request.method in {'GET', 'POST'}:
-        host = request.client.host
+        # Security audit fix B7: proxy-aware client IP.
+        host = _get_client_ip(request)
 
         async with ip_lock:
+            now_ts = get_utc_now().timestamp()
             if host not in ip_stats:
                 ip_stats[host] = dict()
                 ip_stats[host]['attempts'] = 1
-                ip_stats[host]['timestamp'] = get_utc_now().timestamp()
+                ip_stats[host]['timestamp'] = now_ts
             else:
                 ip_stats[host]['attempts'] += 1
+            # Security audit fix B6: refresh the last-attempt timestamp on every
+            # failure so the unblock window in ``check_blocked_ip`` is measured
+            # from the latest failed attempt, not from the first one. Previous
+            # behaviour let an attacker pacing attempts across ``block_time``
+            # evade blocking entirely.
+            ip_stats[host]['last_attempt_ts'] = now_ts
 
             if ip_stats[host]['attempts'] >= attempts:
                 ip_block.add(host)

@@ -488,8 +488,28 @@ static int w_enrollment_process_agent_key(char *buffer) {
 static int w_enrollment_verify_ca_certificate(const SSL *ssl, const char *ca_cert, const char *hostname) {
     assert(ssl != NULL);
     if (ca_cert == NULL) {
-        mdebug1("Registering agent to unverified manager");
-        return 0;
+        /*
+         * Security audit fix A7: previously the agent silently accepted any
+         * TLS certificate from the manager when no CA was configured, with
+         * only an ``mdebug1`` line in the log. Combined with the manager
+         * sending the freshly-minted cleartext agent encryption key right
+         * back over that same TLS session, a single LAN-MITM at enrollment
+         * yielded permanent agent impersonation. Refuse to register without
+         * a configured CA, and log the refusal at ``merror`` so it surfaces
+         * in default deployments. Operators that genuinely want the previous
+         * behaviour can set ``enrollment.allow_unverified_manager = 1`` in
+         * ``internal_options.conf`` (see ``w_enrollment_allow_unverified``).
+         */
+        extern int w_enrollment_allow_unverified(void);
+        if (w_enrollment_allow_unverified()) {
+            mwarn("Registering agent to unverified manager (allow_unverified_manager=1).");
+            return 0;
+        }
+        merror("Refusing to register to manager without server CA certificate. "
+               "Configure <server_ca_path> in <enrollment> or set "
+               "enrollment.allow_unverified_manager=1 in internal_options.conf "
+               "to opt out (NOT recommended).");
+        return 1;
     }
 
     minfo("Verifying manager's certificate");
@@ -501,6 +521,13 @@ static int w_enrollment_verify_ca_certificate(const SSL *ssl, const char *ca_cer
 
     minfo("Manager has been verified successfully");
     return 0;
+}
+
+/* Security audit fix A7: opt-out helper, defined here so the symbol lives with
+ * the only call site. Uses the same internal-options machinery as the rest of
+ * the agent for consistency. */
+int w_enrollment_allow_unverified(void) {
+    return getDefine_Int_default("enrollment", "allow_unverified_manager", 0, 1, 0);
 }
 
 /**

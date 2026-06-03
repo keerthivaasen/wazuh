@@ -875,34 +875,34 @@ def load_wazuh_xml(xml_path, data=None):
     # Replace &lt; and &gt; currently present in the config
     data = data.replace('&lt;', '_custom_amp_lt_').replace('&gt;', '_custom_amp_gt_')
 
-    custom_entities = {
-        'backslash': '\\'
-    }
+    # Security audit fix B10: previously this function declared a DOCTYPE with
+    # a custom ``&backslash;`` entity and called ``fromstring(...,
+    # forbid_entities=False)`` so the parser would resolve it. That setting
+    # also re-enabled *all* internal/external entity declarations, allowing
+    # billion-laughs / quadratic-blowup DoS against the manager process for
+    # anyone with ``cluster:update_config``. We rewrite this to do the
+    # backslash placeholder substitution as numeric character references
+    # (``&#92;``) which the XML standard resolves without needing a DOCTYPE,
+    # then parse with entity declarations forbidden.
+    BACKSLASH_PLACEHOLDER = '&#92;'
 
-    # replace every custom entity
-    for character, replacement in custom_entities.items():
-        data = re.sub(replacement.replace('\\', '\\\\'), f'&{character};', data)
+    # Replace literal backslashes with the numeric char reference; no DOCTYPE needed.
+    data = data.replace('\\', BACKSLASH_PLACEHOLDER)
 
     # < characters should be escaped as &lt; unless < is starting a <tag> or a comment
     data = re.sub(r"<(?!/?\w+.+>|!--)", "&lt;", data)
 
-    # replace \< by &lt, only outside xml tags;
-    data = re.sub(r'^&backslash;<(.*[^>])$', r'&backslash;&lt;\g<1>', data)
-
-    # replace \> by &gt;
-    data = re.sub(r'&backslash;>', '&backslash;&gt;', data)
-
-    # default entities
+    # default entities the parser already knows about
     default_entities = ['amp', 'lt', 'gt', 'apos', 'quot']
 
-    # & characters should be escaped if they don't represent an &entity;
-    data = re.sub(f"&(?!({'|'.join(default_entities + list(custom_entities))});)", "&amp;", data)
+    # & characters should be escaped if they don't represent a known entity
+    # (numeric char refs ``&#NNN;`` are also preserved).
+    data = re.sub(
+        f"&(?!({'|'.join(default_entities)});|#\\d+;)",
+        "&amp;", data
+    )
 
-    entities = '<!DOCTYPE xmlfile [\n' + \
-               '\n'.join([f'<!ENTITY {name} "{value}">' for name, value in custom_entities.items()]) + \
-               '\n]>\n'
-
-    return fromstring(f"{entities}<root_tag>{data}</root_tag>", forbid_entities=False)
+    return fromstring(f"<root_tag>{data}</root_tag>", forbid_entities=True)
 
 
 class WazuhVersion:
@@ -1230,19 +1230,37 @@ class WazuhDBBackend(AbstractDatabaseBackend):
         Substitute request parameters in query. This is only necessary when the backend is wdb. Sqlite substitutes
         parameters by itself.
         """
+
+        def _quote_sql_string(s):
+            """Escape a string for safe inclusion inside SQL single quotes.
+
+            Security audit fix B4: ``_clean_filter`` only sanitised single-quote
+            characters when the *whole* filter value was a ``str``. List-typed
+            legacy filters (``older_than``, multi-value group filters, etc.)
+            were dropped straight into the query inside single quotes without
+            escaping, allowing second-order SQL injection into wazuh-db. We now
+            escape every embedded ``'`` (SQL standard: double the quote) and
+            reject NUL bytes that would terminate the C-string wdb parses.
+            """
+            if not isinstance(s, str):
+                s = str(s)
+            if '\x00' in s:
+                raise ValueError("NUL byte in SQL parameter")
+            return "'" + s.replace("'", "''") + "'"
+
         for k, v in request.items():
             if isinstance(v, list):
                 values = list()
                 for element in v:
                     if isinstance(element, (int, float)) or (isinstance(element, str) and element.isnumeric()):
-                        values.append(element)
+                        values.append(str(element))
                     else:
-                        values.append(f"'{element}'")
+                        values.append(_quote_sql_string(element))
                 value = f"{','.join(values)}"
             elif isinstance(v, (int, float)):
                 value = f"{v}"
             elif isinstance(v, str):
-                value = f"'{v}'"
+                value = _quote_sql_string(v)
             else:
                 raise TypeError(f'Invalid type for request parameters: {type(v)}')
             # Escape backslash to avoid re error

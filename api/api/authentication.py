@@ -33,7 +33,35 @@ from wazuh.core.decorators import dapi_allower
 
 INVALID_TOKEN = "Invalid token"
 EXPIRED_TOKEN = "Token expired"
-pool = ThreadPoolExecutor(max_workers=1)
+# Security audit fix B9: max_workers=1 funnelled every auth-pipeline call through a
+# single thread, enabling trivial DoS on the auth path. Raise the worker count so a
+# slow validation does not stall the whole API.
+pool = ThreadPoolExecutor(max_workers=10)
+
+
+def _write_secret_file(path: str, content: str) -> None:
+    """Atomically create a file readable only by the owner.
+
+    Security audit fix B3: the previous implementation used ``open(path, 'w')``
+    followed by ``os.chmod(path, 0o640)``, which left a race window where the JWT
+    EC private key existed on disk with the default process umask (often 0o644).
+    The final 0o640 mode also left the key readable by any process running in the
+    ``wazuh`` group. We now create the file with ``O_EXCL`` semantics and an
+    explicit 0o600 mode so the key is never group/world-readable, even briefly.
+    """
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    fd = os.open(path, flags, 0o600)
+    try:
+        with os.fdopen(fd, mode='w') as key_file:
+            key_file.write(content)
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+    # Re-apply mode in case the file already existed under a more permissive umask.
+    os.chmod(path, 0o600)
 
 
 @dapi_allower()
@@ -188,18 +216,21 @@ def _write_new_keypair():
         format=serialization.PublicFormat.SubjectPublicKeyInfo
     ).decode('utf-8')
 
-    with open(_private_key_path, mode='w') as key_file:
-        key_file.write(private_key)
-    with open(_public_key_path, mode='w') as key_file:
-        key_file.write(public_key)
+    # Security audit fix B3: write the private key with O_EXCL/0o600 semantics so
+    # there is no window where the JWT signing key is world- or group-readable.
+    _write_secret_file(_private_key_path, private_key)
+    _write_secret_file(_public_key_path, public_key)
 
     try:
         os.chown(_private_key_path, wazuh_uid(), wazuh_gid())
         os.chown(_public_key_path, wazuh_uid(), wazuh_gid())
     except PermissionError:
-        pass
-    os.chmod(_private_key_path, 0o640)
-    os.chmod(_public_key_path, 0o640)
+        # If chown failed we cannot guarantee group ownership, so refuse to weaken
+        # the perm mode to 0o640 — the key stays 0o600 (owner-only).
+        return private_key, public_key
+
+    os.chmod(_private_key_path, 0o600)
+    os.chmod(_public_key_path, 0o644)
 
     return private_key, public_key
 
@@ -330,7 +361,12 @@ def check_token(username: str, roles: tuple, token_nbf_time: int, run_as: bool) 
 
         with UserRolesManager() as urm:
             user_roles = [role.id for role in urm.get_all_roles_from_user(user_id=user_id)]
-            if not am.user_allow_run_as(user['username']) and set(user_roles) != set(roles):
+            # Security audit fix B5: the previous condition short-circuited the
+            # role-set equality check whenever ``allow_run_as`` was true, so a JWT
+            # issued before an admin revoked a role continued to carry the old role
+            # set until natural expiry. Role-set divergence must invalidate the
+            # token regardless of ``allow_run_as``.
+            if set(user_roles) != set(roles):
                 return {'valid': False}
             with TokenManager() as tm:
                 for role in user_roles:

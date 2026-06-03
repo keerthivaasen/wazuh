@@ -15,23 +15,54 @@
 #include <openssl/conf.h>
 #include <openssl/evp.h>
 #include <openssl/err.h>
+#include <openssl/rand.h>
 #include "aes_op.h"
 
 typedef unsigned char uchar;
 
+/*
+ * Security audit fix A1: previously a *single static IV* — the ASCII string
+ * ``"FEDCBA0987654321"`` — was reused for every AES-256-CBC encryption with
+ * every per-agent key, across reboots, forever. NIST SP 800-38A §6.2
+ * explicitly forbids static IV with CBC: identical plaintext prefixes (and
+ * Wazuh's wire framing has a long deterministic prefix) yield identical
+ * ciphertext prefixes, allowing message-type fingerprinting and XOR-based
+ * partial recovery on colliding blocks. We now generate a fresh 16-byte IV
+ * for every encryption using ``RAND_bytes`` (CSPRNG) and prepend it to the
+ * ciphertext on the wire. Decryption reads the first 16 bytes as the IV.
+ *
+ * Wire format change (intentional): ciphertext grows by 16 bytes. Peers
+ * built before this change will fail to decrypt. The user explicitly opted
+ * into the wire-protocol break as part of the audit response.
+ */
+
+#define AES_IV_LEN 16
 
 int OS_AES_Str(const char *input, char *output, const char *charkey,
               long size, short int action)
 {
-    static unsigned char *iv = (unsigned char *)"FEDCBA0987654321";
-
-    if(action == OS_ENCRYPT)
-    {
-        return encrypt_AES((const uchar *)input, (int)size,(uchar *)charkey, iv,(uchar *)output);
-    }
-    else
-    {
-        return decrypt_AES((const uchar *)input, (int)size,(uchar *)charkey, iv,(uchar *)output);
+    if (action == OS_ENCRYPT) {
+        unsigned char iv[AES_IV_LEN];
+        if (RAND_bytes(iv, AES_IV_LEN) != 1) {
+            return 0;
+        }
+        memcpy(output, iv, AES_IV_LEN);
+        int ct_len = encrypt_AES((const uchar *)input, (int)size,
+                                 (uchar *)charkey, iv,
+                                 (uchar *)output + AES_IV_LEN);
+        if (ct_len <= 0) {
+            return 0;
+        }
+        return ct_len + AES_IV_LEN;
+    } else {
+        if (size < AES_IV_LEN) {
+            return 0;
+        }
+        unsigned char iv[AES_IV_LEN];
+        memcpy(iv, input, AES_IV_LEN);
+        return decrypt_AES((const uchar *)input + AES_IV_LEN,
+                           (int)(size - AES_IV_LEN),
+                           (uchar *)charkey, iv, (uchar *)output);
     }
 }
 

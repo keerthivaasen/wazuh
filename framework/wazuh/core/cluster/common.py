@@ -40,6 +40,28 @@ _ALLOWED_PREFIXES = (
 
 ALLOWED_CALLABLES_PACKAGES = ["wazuh", "api"]
 
+# Security audit fix B2: strict allow-list of fully qualified module paths the
+# cluster JSON decoder may import via ``importlib.import_module``. The previous
+# prefix-only check (``module_path.split('.')[0] in ALLOWED_CALLABLES_PACKAGES``)
+# let any reachable submodule run its top-level code as a side effect of
+# decoding a JSON message. ``import_module`` of a module with side-effects
+# (DB connection, file write, thread start) is enough to turn a JSON-decode
+# call site into a code-execution primitive. Operators who legitimately need
+# more entries should curate this list explicitly.
+ALLOWED_CALLABLE_MODULES = frozenset({
+    "wazuh.core.cluster.cluster",
+    "wazuh.core.cluster.common",
+    "wazuh.core.cluster.dapi.dapi",
+    "wazuh.core.cluster.utils",
+    "wazuh.core.results",
+    "wazuh.core.exception",
+    "wazuh.core.wdb",
+    "wazuh.core.wdb_http",
+    "wazuh.agent",
+    "wazuh.manager",
+    "wazuh.cluster",
+})
+
 MAX_TOTAL_SIZE = 268435456  # maximum total size of the message to receive in bytes (256 MiB)
 
 MAX_CHUNK_SIZE = 10485760  # maximum chunk size of the message to receive in bytes (10 MiB)
@@ -1908,14 +1930,18 @@ def as_wazuh_object(dct: Dict):
                 classname = qualname[0] if len(qualname) > 1 else None
                 module_path = encoded_callable['__module__']
 
-                package_name = module_path.split('.')[0]
-                if package_name not in ALLOWED_CALLABLES_PACKAGES:
+                # Security audit fix B2: enforce a strict allow-list of full
+                # module paths rather than only the prefix. ``import_module``
+                # runs the target module's top-level code, so prefix-only
+                # filtering was a code-execution sink.
+                if module_path not in ALLOWED_CALLABLE_MODULES:
                     raise exception.WazuhInternalError(
                         1000,
                         extra_message=f"Decoding callable from module '{module_path}' is not allowed",
                         cmd_error=True
                     )
 
+                package_name = module_path.split('.')[0]
                 relative_mod = module_path.removeprefix(package_name)
                 module = import_module(relative_mod, package=package_name)
 
@@ -1939,10 +1965,34 @@ def as_wazuh_object(dct: Dict):
 
         elif '__wazuh_exception__' in dct:
             wazuh_exception = dct['__wazuh_exception__']
-            return getattr(exception, wazuh_exception['__class__']).from_dict(wazuh_exception['__object__'])
+            # Security audit fix B2: ``getattr(exception, attacker_choice)``
+            # let any module-level attribute act as the constructor target,
+            # including helper functions and dunder names. Require the
+            # resolved attribute to be a subclass of the project base
+            # exception class so JSON cannot reach arbitrary callables.
+            cls_name = wazuh_exception['__class__']
+            cls = getattr(exception, cls_name, None)
+            if (cls is None or not isinstance(cls, type) or
+                    not issubclass(cls, exception.WazuhException)):
+                raise exception.WazuhInternalError(
+                    1000,
+                    extra_message=f"Refusing to decode unknown wazuh exception class '{cls_name}'",
+                    cmd_error=True
+                )
+            return cls.from_dict(wazuh_exception['__object__'])
         elif '__wazuh_result__' in dct:
             wazuh_result = dct['__wazuh_result__']
-            return getattr(wresults, wazuh_result['__class__']).decode_json(wazuh_result['__object__'])
+            # Security audit fix B2: same hardening for result classes.
+            cls_name = wazuh_result['__class__']
+            cls = getattr(wresults, cls_name, None)
+            if (cls is None or not isinstance(cls, type) or
+                    not issubclass(cls, wresults.AbstractWazuhResult)):
+                raise exception.WazuhInternalError(
+                    1000,
+                    extra_message=f"Refusing to decode unknown wazuh result class '{cls_name}'",
+                    cmd_error=True
+                )
+            return cls.decode_json(wazuh_result['__object__'])
         elif '__wazuh_datetime__' in dct:
             return datetime.datetime.fromisoformat(dct['__wazuh_datetime__'])
         elif '__unhandled_exc__' in dct:

@@ -10,12 +10,35 @@
 
 #include <shared.h>
 #include <stdio.h>
+#include <openssl/crypto.h>
 #include "auth.h"
 #include "defs.h"
 #include "os_err.h"
 #include "string_op.h"
 #include "wazuhdb_queries_op.h"
 #include "wdb.h"
+
+/*
+ * Security audit fix A8: constant-time password comparison. The previous
+ * implementation used ``strncmp``, which exits at the first byte mismatch and
+ * leaks the matched prefix length through timing. With the enrollment service
+ * sitting on TCP/1515 and no rate-limit, that is a network-reachable timing
+ * oracle on the shared enrollment password. ``CRYPTO_memcmp`` from OpenSSL is
+ * documented constant-time.
+ *
+ * ``buf`` is attacker-controlled; ``secret`` is the configured password. We
+ * compare exactly ``secret_len`` bytes from both, but only after confirming
+ * that the candidate is at least that long. Length-equality is checked
+ * conventionally — password *length* is not part of the secret here.
+ */
+static int auth_ct_password_eq(const char *buf, const char *secret) {
+    size_t secret_len = strlen(secret);
+    size_t buf_len = strnlen(buf, secret_len + 1);
+    if (buf_len < secret_len) {
+        return 0;
+    }
+    return CRYPTO_memcmp(buf, secret, secret_len) == 0;
+}
 
 #ifdef WAZUH_UNIT_TESTING
 #define static
@@ -83,7 +106,8 @@ w_err_t w_auth_parse_data(const char* buf,
         parseok = FALSE;
         if (strncmp(buf, "OSSEC PASS: ", 12) == 0) {
             buf += 12;
-            if (strlen(buf) > strlen(authpass) && strncmp(buf, authpass, strlen(authpass)) == 0) {
+            /* Security audit fix A8: constant-time compare to defeat timing oracle. */
+            if (strlen(buf) > strlen(authpass) && auth_ct_password_eq(buf, authpass)) {
                 buf += strlen(authpass);
                 if (*buf == ' ') {
                     buf++;

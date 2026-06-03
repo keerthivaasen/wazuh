@@ -55,6 +55,48 @@ general_request_counter = 0
 general_current_time = None
 
 
+def _get_client_ip(request) -> str:
+    """Return the real client IP, honouring a configured trusted reverse proxy.
+
+    Security audit fix B7: the previous code used ``request.client.host``
+    unconditionally. In any reverse-proxy / load-balancer / TLS-terminating
+    ingress deployment that collapses every external client onto the proxy
+    address, which (a) defeats per-IP brute-force defence and (b) lets one
+    attacker DoS every legitimate user behind the same proxy.
+
+    When the operator configures ``access.proxy_trusted_hops`` (>=1) we treat
+    the request as arriving from a trusted proxy and pick the originating IP
+    from the rightmost ``Forwarded``/``X-Forwarded-For`` hop that is *not*
+    counted as a trusted hop. We never trust the header by default — opt-in
+    only, so unconfigured deployments preserve the existing source-IP
+    behaviour.
+    """
+    direct_host = request.client.host if getattr(request, 'client', None) else ''
+    try:
+        trusted_hops = int(
+            configuration.api_conf.get('access', {}).get('proxy_trusted_hops', 0)
+        )
+    except (TypeError, ValueError):
+        trusted_hops = 0
+
+    if trusted_hops <= 0:
+        return direct_host
+
+    headers = getattr(request, 'headers', {}) or {}
+    forwarded_for = headers.get('x-forwarded-for') or headers.get('X-Forwarded-For')
+    if not forwarded_for:
+        return direct_host
+
+    # X-Forwarded-For is left-to-right: client, proxy1, proxy2, ...
+    # Skip ``trusted_hops`` entries from the right; the next one is the real client.
+    parts = [p.strip() for p in forwarded_for.split(',') if p.strip()]
+    if not parts:
+        return direct_host
+
+    target_index = max(0, len(parts) - 1 - trusted_hops)
+    return parts[target_index] or direct_host
+
+
 async def access_log(request: ConnexionRequest, response: Response, prev_time: time):
     """Generate Log message from the request."""
 
@@ -87,10 +129,17 @@ async def access_log(request: ConnexionRequest, response: Response, prev_time: t
             if auth_type == 'basic':
                 user, _ = base64.b64decode(user_passw).decode("latin1").split(":", 1)
             elif auth_type == 'bearer':
+                # Security audit fix B8: previously decoded with
+                # ``verify_exp=False`` so an attacker presenting any old/expired
+                # signed JWT got their chosen ``sub`` written into the access
+                # log even though the real security handler rejected the
+                # request. That permanently poisoned the audit trail and aided
+                # account-takeover deniability. Enforce expiry like the rest
+                # of the auth pipeline; on any decode failure the request is
+                # logged as ``UNKNOWN_USER_STRING``.
                 s = jwt.decode(user_passw, generate_keypair()[1],
                             algorithms=[JWT_ALGORITHM],
-                            audience='Wazuh API REST',
-                            options={'verify_exp': False})
+                            audience='Wazuh API REST')
                 user = s['sub']
                 if HASH_AUTH_CONTEXT_KEY in s:
                     hash_auth_context = s[HASH_AUTH_CONTEXT_KEY]
@@ -134,13 +183,22 @@ async def check_blocked_ip(request: Request):
     global ip_block, ip_stats
     access_conf = configuration.api_conf['access']
     block_time = access_conf['block_time']
-    host = request.client.host
+    # Security audit fix B7: honour trusted proxy hops when present.
+    host = _get_client_ip(request)
 
     async with ip_lock:
         try:
-            if get_utc_now().timestamp() - block_time >= ip_stats[host]['timestamp']:
+            # Security audit fix B6: the unblock window is measured from
+            # ``last_attempt_ts`` (which we now refresh on every failed attempt
+            # in prevent_bruteforce_attack), not from the first failure. The
+            # previous comparison let the block window collapse — an attacker
+            # who paced failures across ``block_time`` was effectively never
+            # blocked.
+            last_attempt_ts = ip_stats[host].get('last_attempt_ts',
+                                                  ip_stats[host]['timestamp'])
+            if get_utc_now().timestamp() - last_attempt_ts >= block_time:
                 del ip_stats[host]
-                ip_block.remove(host)
+                ip_block.discard(host)
         except (KeyError, ValueError):
             pass
 

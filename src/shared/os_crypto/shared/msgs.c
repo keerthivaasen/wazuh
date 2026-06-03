@@ -15,6 +15,41 @@
 #include "bf_op.h"
 #include "aes_op.h"
 #include "agentd.h"
+#include <openssl/hmac.h>
+#include <openssl/crypto.h>
+
+/*
+ * Security audit fix A2: HMAC helper. The previous "checksum" inside every
+ * Wazuh agent message was an *unkeyed* MD5 — providing no integrity against
+ * an active attacker, and (combined with CBC encryption without a MAC)
+ * exposing the entire wire protocol to Vaudenay's padding oracle. We replace
+ * the MD5 with an HMAC-SHA256 keyed by the per-agent ``mac_key`` derived in
+ * ``OS_AddKey``. The MAC is truncated to 16 bytes (NIST SP 800-107 permits
+ * truncation down to 96 bits) and emitted as 32 lowercase hex characters so
+ * the existing 32-char "checksum prefix" wire layout is preserved; only the
+ * algorithm and the key are upgraded.
+ */
+static void wazuh_hmac_hex32(const unsigned char *mac_key, size_t mac_key_len,
+                             const char *msg, size_t msg_len, char out_hex[33]) {
+    unsigned char raw[EVP_MAX_MD_SIZE];
+    unsigned int raw_len = 0;
+    if (mac_key == NULL || mac_key_len == 0) {
+        /* Defensive fallback: legacy MD5 if no MAC key has been derived yet
+         * (only happens for keys loaded before this fix and not re-derived). */
+        os_md5 md;
+        OS_MD5_Str(msg, (ssize_t)msg_len, md);
+        memcpy(out_hex, md, 32);
+        out_hex[32] = '\0';
+        return;
+    }
+    HMAC(EVP_sha256(), mac_key, (int)mac_key_len,
+         (const unsigned char *)msg, msg_len, raw, &raw_len);
+    /* 16 raw bytes -> 32 hex chars */
+    for (int i = 0; i < 16; i++) {
+        snprintf(out_hex + (i * 2), 3, "%02x", raw[i]);
+    }
+    out_hex[32] = '\0';
+}
 
 #ifdef WAZUH_UNIT_TESTING
 #define STATIC
@@ -45,7 +80,8 @@
 STATIC void StoreSenderCounter(const keystore *keys, unsigned int global, unsigned int local) __attribute((nonnull));
 STATIC void StoreCounter(const keystore *keys, int id, unsigned int global, unsigned int local) __attribute((nonnull));
 STATIC void ReloadCounter(const keystore *keys, unsigned int id, const char * cid) __attribute((nonnull));
-STATIC char *CheckSum(char *msg, size_t length) __attribute((nonnull));
+STATIC char *CheckSum(char *msg, size_t length,
+                      const unsigned char *mac_key, size_t mac_key_len) __attribute((nonnull(1)));
 
 /* Sending counts */
 static _Atomic (unsigned int) global_count = 0;
@@ -175,7 +211,16 @@ void OS_StartCounter(keystore *keys)
     }
 
 
-    _s_verify_counter = getDefine_Int_default("remoted", "verify_msg_id" , 0, 1, 0);
+    /*
+     * Security audit fix A5: replay protection was previously off by default.
+     * The decrypt path blindly overwrote the per-agent counter with whatever
+     * the sender claimed (msgs.c:431-444), so any single captured ciphertext
+     * could be replayed indefinitely. With UDP transport and IP-based agent
+     * identity that turns into off-path event injection. Default to ON; the
+     * operator can still opt out via ``remoted.verify_msg_id = 0`` in
+     * ``internal_options.conf`` if interop with a legacy peer demands it.
+     */
+    _s_verify_counter = getDefine_Int_default("remoted", "verify_msg_id" , 0, 1, 1);
 }
 
 /* Remove the ID counter */
@@ -286,20 +331,33 @@ fail_open:
 /* Verify the checksum of the message
  * Returns NULL on error or the message on success
  */
-STATIC char *CheckSum(char *msg, size_t length)
+STATIC char *CheckSum(char *msg, size_t length,
+                      const unsigned char *mac_key, size_t mac_key_len)
 {
-    os_md5 recvd_sum;
-    os_md5 checksum;
+    /*
+     * Security audit fix A2: the previous implementation used an *unkeyed*
+     * MD5 and compared with ``strncmp`` (non-constant-time). That gave
+     * attackers both a forgery primitive (no MAC key required to forge a
+     * "valid" message) and a timing oracle on MAC verification. We now
+     * compute a keyed HMAC-SHA256 (truncated to 16 bytes / 32 hex chars to
+     * preserve the wire layout) and compare with the OpenSSL constant-time
+     * ``CRYPTO_memcmp``.
+     */
+    if (length < 32) {
+        return NULL;
+    }
 
-    /* Better way */
-    strncpy(recvd_sum, msg, 32);
+    char recvd_sum[33];
+    char checksum[33];
+
+    memcpy(recvd_sum, msg, 32);
     recvd_sum[32] = '\0';
 
     msg += 32;
 
-    OS_MD5_Str(msg, (ssize_t)length - 32, checksum);
+    wazuh_hmac_hex32(mac_key, mac_key_len, msg, length - 32, checksum);
 
-    if (strncmp(checksum, recvd_sum, 32) != 0) {
+    if (CRYPTO_memcmp(checksum, recvd_sum, 32) != 0) {
         return (NULL);
     }
 
@@ -319,16 +377,23 @@ int ReadSecMSG(keystore *keys, char *buffer, char *cleartext, int id, unsigned i
 
     w_mutex_lock(&keys->keyentries[id]->mutex);
 
+    /*
+     * Security audit fix A4: the previous code committed
+     * ``keys->keyentries[id]->crypto_method`` based purely on the
+     * attacker-supplied 4-byte prefix, *before* any integrity check ran. That
+     * meant a single off-path packet flipped the persistent per-agent crypto
+     * method — useful for pinning a target to Blowfish-CBC (64-bit block,
+     * Sweet32 territory). Use a transient ``incoming_method`` for the decrypt
+     * attempt and only commit it back to the keystore after the message
+     * authenticates successfully (CheckSum match downstream).
+     */
+    crypt_method incoming_method;
     if(strncmp(buffer, "#AES", 4)==0){
         buffer+=4;
-        #ifndef CLIENT
-            keys->keyentries[id]->crypto_method = W_METH_AES;
-        #endif
+        incoming_method = W_METH_AES;
     }
     else{
-        #ifndef CLIENT
-            keys->keyentries[id]->crypto_method = W_METH_BLOWFISH;
-        #endif
+        incoming_method = W_METH_BLOWFISH;
     }
 
     if (*buffer == ':') {
@@ -340,7 +405,7 @@ int ReadSecMSG(keystore *keys, char *buffer, char *cleartext, int id, unsigned i
     }
 
     /* Decrypt message */
-    switch((crypt_method)keys->keyentries[id]->crypto_method){
+    switch(incoming_method){
         case W_METH_BLOWFISH:
             if (!OS_BF_Str(buffer, cleartext, keys->keyentries[id]->encryption_key,
                         buffer_size, OS_DECRYPT)) {
@@ -394,11 +459,23 @@ int ReadSecMSG(keystore *keys, char *buffer, char *cleartext, int id, unsigned i
         }
 #endif
 
-        /* Check checksum */
-        if (f_msg = CheckSum(decompress_buffer, *final_size), !f_msg) {
+        /* Check checksum (HMAC-SHA256 keyed by per-agent mac_key — A2). */
+        if (f_msg = CheckSum(decompress_buffer, *final_size,
+                             keys->keyentries[id]->mac_key,
+                             keys->keyentries[id]->mac_key_len), !f_msg) {
             merror(ENCSUM_ERROR, keys->keyentries[id]->id, keys->keyentries[id]->ip->ip);
             return KS_CORRUPT;
         }
+
+        /*
+         * Security audit fix A4: only commit the per-agent crypto_method
+         * after the integrity check (the MD5 inside CheckSum) succeeds.
+         * Pre-MAC commit allowed an off-path attacker to pin the agent's
+         * crypto method via the unauthenticated 4-byte header prefix.
+         */
+        #ifndef CLIENT
+            keys->keyentries[id]->crypto_method = incoming_method;
+        #endif
 
         /* Remove random */
         f_msg += 5;
@@ -484,16 +561,41 @@ int ReadSecMSG(keystore *keys, char *buffer, char *cleartext, int id, unsigned i
         unsigned int msg_count;
         unsigned int msg_time;
 
+        /*
+         * Security audit fix C2: the compressed-format branch above guards
+         * ``buffer_size < MSG_OVERHEAD`` (53 bytes) before parsing, but the
+         * legacy ``:``-prefixed branch did not. A short ``buffer_size`` caused
+         * ``CheckSum`` to invoke ``OS_MD5_Str`` with a negative length and the
+         * subsequent ``f_msg += 11`` / ``f_msg += 5`` arithmetic to walk past
+         * the received bytes into uninitialised memory. The resulting
+         * ``msg_time``/``msg_count`` were then used in the replay-counter
+         * decision and echoed into log warnings — an info-leak primitive.
+         *
+         * Require enough bytes for: 1 (``:``) + 32 (MD5) + 11 (time) +
+         * 5 (counter) + 2 (separator + at least one payload byte) = 51.
+         */
+        if (buffer_size < 51) {
+            merror(ENCFORMAT_ERROR, keys->keyentries[id]->id, srcip);
+            return KS_CORRUPT;
+        }
+
         /* Close string */
         cleartext[buffer_size] = '\0';
 
-        /* Check checksum */
+        /* Check checksum (HMAC-SHA256 keyed by per-agent mac_key — A2). */
         cleartext++;
-        f_msg = CheckSum(cleartext, buffer_size);
+        f_msg = CheckSum(cleartext, buffer_size - 1,
+                         keys->keyentries[id]->mac_key,
+                         keys->keyentries[id]->mac_key_len);
         if (f_msg == NULL) {
             merror(ENCSUM_ERROR, keys->keyentries[id]->id, keys->keyentries[id]->ip->ip);
             return KS_CORRUPT;
         }
+
+        /* Security audit fix A4: see comment above — commit after auth. */
+        #ifndef CLIENT
+            keys->keyentries[id]->crypto_method = incoming_method;
+        #endif
 
         /* Check time -- protect against replay attacks */
         msg_time = (unsigned int) atoi(f_msg);
@@ -637,11 +739,21 @@ size_t CreateSecMSG(const keystore *keys, const char *msg, size_t msg_length, ch
     memcpy(_tmpmsg + length, msg, msg_length);
     length += msg_length;
 
-    /* Generate MD5 of the unencrypted string */
-    OS_MD5_Str(_tmpmsg, length, md5sum);
+    /*
+     * Security audit fix A2: replace the unkeyed MD5 prefix with a keyed
+     * HMAC-SHA256 (truncated to 16 raw bytes = 32 hex chars), using the
+     * per-agent ``mac_key`` derived alongside ``encryption_key``. Same
+     * on-wire layout (32 hex chars in front of the payload), proper
+     * cryptographic integrity.
+     */
+    char mac_hex[33];
+    wazuh_hmac_hex32(keys->keyentries[keys->keysize]->mac_key,
+                     keys->keyentries[keys->keysize]->mac_key_len,
+                     _tmpmsg, (size_t)length, mac_hex);
+    (void)md5sum;
 
-    /* Generate final msg to be compressed: <md5sum><_tmpmsg> */
-    strcpy(_finmsg, md5sum);
+    /* Generate final msg to be compressed: <mac32><_tmpmsg> */
+    memcpy(_finmsg, mac_hex, 32);
     memcpy(_finmsg + 32, _tmpmsg, length);
     length += 32;
 

@@ -864,7 +864,25 @@ int is_registry_nodiff(const char *key_name, const char *value_name, int arch){
 
 char* filter(const char *string) {
 #ifndef WIN32
-    /* Unix version: we'll escape expansion symbols */
+    /* Unix version: we'll escape expansion symbols.
+     *
+     * Security audit fix C3: the previous implementation only escaped the four
+     * characters ``" \ $ `` and dropped the rest through unchanged. Inside the
+     * double-quoted argument of ``diff "..."`` that handles most metachars,
+     * but ``\n`` and ``\r`` are *not* protected by double quotes — ``system()``
+     * invokes ``/bin/sh -c``, which treats a newline as a command separator.
+     * Any local user who can create a file whose name contains a newline
+     * inside a monitored directory therefore reaches arbitrary command
+     * execution as the syscheckd daemon (root on the agent host). Refuse such
+     * paths up front; we never want them anywhere near ``system()``.
+     */
+    for (const char *p = string; *p; ++p) {
+        if (*p == '\n' || *p == '\r') {
+            mwarn("Refusing to diff path containing control character: rejected by syscheck filter().");
+            return NULL;
+        }
+    }
+
     char *out;
     const char *ptr;
     size_t clen;
